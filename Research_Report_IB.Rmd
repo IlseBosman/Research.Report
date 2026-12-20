@@ -1,0 +1,603 @@
+---
+title: "Research_Report"
+author: "0593737"
+output: html_document
+---
+
+```{r message=FALSE}
+# loading packages
+library(tidyverse)
+library(haven)
+library(gridExtra)
+library(naniar)
+library(lavaan)
+library(tinytex)
+library(psych)
+library(WeMix)
+library(modelsummary)
+library(broom)
+library(gt)
+library(xtable)
+library(MLMusingR)
+```
+
+#### Specifying functions to be used later 
+
+```{r}
+# specifying icc function
+icc<- function(sigma_between, sigma_error) {
+  sigma_between / (sigma_between + sigma_error)
+}
+```
+
+```{r}
+# specifying strength function
+strength<- function(var_null, var_full) {
+  1 - var_full/ var_null
+}
+
+strength_total<- function(tau_null, sigma_null, tau_full, sigma_full) {
+  (sigma_null - sigma_full + tau_null - tau_full)/(tau_null + sigma_null)
+}
+```
+
+```{r}
+# creating function to calculate weighted descriptive statistics with PV
+
+plausible_values_descriptive_stats<- function(data, domain) {
+  
+# an empty vector for the 10 means
+pv_means <- numeric(10)
+
+# we loop over them and calculate the mean with the final weight each time
+for (pv in 1:10) {
+  
+  # the PV variable we need, with numbers 1-10 pasted in between
+  pv_name <- paste0("PV", pv, domain)
+  
+  # calculate the weighted mean using the final weight each time
+  pv_means[pv] <- weighted.mean(data[[pv_name]],
+                                data$W_FSTUWT,
+                                na.rm = TRUE)
+}
+
+# calculate weighted sd for each plausible value
+pv_sds<- numeric(10)
+
+for (pv in 1:10) {
+  pv_name<- paste0("PV", pv, domain)
+  
+  pv_sds[pv]<- sqrt(sum(data$W_FSTUWT * (data[[pv_name]] - pv_means[pv])^2) / sum(data$W_FSTUWT))
+}
+
+final_SD<- mean(pv_sds)
+
+# for each of these 10 means, we do this 80 more times (for replicate weights), 
+# with the 80 final weights
+# all these taken together show how much variety there is around each of the means
+# 1-10
+
+# first, an empty vector for the 10*80 = 800 replicates for PV1 through PV10
+pv_replicates <- list()
+# then, we loop over them
+for (pv in 1:10) {
+  
+  # each time, we create an empty vector for the 80 replicates
+  replicate_means <- numeric(80)
+  
+  # the name of the PV variable we need, we paste 2-10 in the middle
+  pv_name <- paste0("PV", pv, domain)
+  
+  # we loop over the 80 weights we need to use
+  for (rep in 1:80) {
+    
+    # the weight we want to use, we paste 1-80 behind FSTUWT
+    weight <- paste0("W_FSTURWT", rep)
+    
+    # calc the replicate means
+    replicate_means[rep] <- weighted.mean(data[[pv_name]],
+                                          data[[weight]],
+                                          na.rm = TRUE)
+  }
+  
+  # store those replicates in the vector made earlier 
+  pv_replicates[[pv]] <- replicate_means
+}
+
+# then, we also need one sampling variance per PV variable 
+# (so 10 sampling variances)
+# these are calculated using the Balanced Repeated Replication (BRR) method
+# the formula for this is:
+# sigma^2 = 1/(80(1-0.5)^2) * the sum of all (theta_hati - theta_hat)^2
+# where theta_hati is each of the replicate means, and theta_hat is each of the 
+# means
+# and 1/(80(1-0.5)^2) = 1/20
+
+# create an empty vector for the 10 sampling variances
+sampling_variances <- numeric(10)
+
+# we loop over them
+for (pv in 1:10) {
+  
+  # each time, we subtract the mean from the replicate value
+  sampling_variances[pv] <- (1/20) * sum((pv_replicates[[pv]] - pv_means[[pv]])^2)
+}
+
+# applying rubins rules
+m <- 10
+
+# then, the final mean estimate for MATH is the average of the 10 final estimates
+# pv_means
+final_mean <- mean(pv_means)
+
+  V_W<- mean(sampling_variances) # within variance
+  V_B<- var(pv_means) # between variance
+  V_T<- V_W + V_B + V_B / m # total variance
+  
+# standard error
+  SE<- sqrt(V_T)
+
+# then, the sampling variance for each of the PVMATH variables is the average
+# of the sampling variances
+final_samplingvar <- mean(sampling_variances)
+
+return(list(pv_means = pv_means, sampling_variances = sampling_variances, final_mean = final_mean, final_SD = final_SD, within_variance = V_W, between_variance = V_B, total_variance = V_T, SE = SE))
+}
+```
+
+```{r}
+# descriptive statistics function for ESCS variable (no PV)
+
+descriptive_stats_ESCS<- function(data) {
+  escs_mean<- weighted.mean(data$ESCS,
+                            data$W_FSTUWT,
+                            na.rm = TRUE)
+  
+  # calculate 80 replicate means
+  replicate_means<- numeric(80)
+  
+  for(rep in 1:80) {
+    weight<- paste0("W_FSTURWT", rep)
+    
+    # calculate replicate mean
+    replicate_means[rep]<- weighted.mean(data$ESCS,
+                                         data[[weight]],
+                                         na.rm = TRUE)
+  }
+  
+# each time, we subtract the mean from the replicate value
+  sampling_variance <- (1/20) * sum((replicate_means- escs_mean)^2)
+
+
+# standard error
+  SE<- sqrt(sampling_variance)
+
+escs_sd<- sqrt(sum(data$W_FSTUWT * (data$ESCS - escs_mean)^2)/ sum(data$W_FSTUWT))
+
+return(list(mean = escs_mean, SD = escs_sd, sampling_variance = sampling_variance, SE = SE))
+}
+
+```
+
+```{r}
+# loading in relevant columns Germany dataset 
+# this can be selected based on the country variables 'CNTRYID' or 'CNT' variable
+# the paste0 argument is used to select all 10 plausible values per domain at once
+
+# Germany 2022 
+dataGEschool2022<- read_sav("CY08MSP_SCH_2022.SAV") |>
+  filter(CNT == "DEU")
+
+dataGEstudent2022<- read_sav("CY08MSP_STU_2022.SAV", 
+                             col_select = any_of(c("CNT", "CNTRYID", "CNTSCHID", "CNTSTUID", "ESCS", "W_FSTUWT",
+                                                 paste0("PV", 1:10, "MATH"), 
+                                                 paste0("PV", 1:10, "READ"), 
+                                                 paste0("PV", 1:10, "SCIE"),
+                                                 paste0("W_FSTURWT", 1:80)))) |> 
+  filter(CNT == "DEU")
+
+# merging school and student data can be done with the CNT and CNTSCHID variables
+GE2022<- merge(dataGEschool2022, dataGEstudent2022, by = "CNTSCHID")
+```
+
+#### Missingness inspection in ESCS variable
+
+```{r}
+# about 13.1% missing
+percentage_escs_GE2022<- GE2022 |> select(ESCS)
+pm <- colMeans(is.na(percentage_escs_GE2022))
+pm[]
+naniar::vis_miss(percentage_escs_GE2022)
+
+# listwise deletion for students with missing ESCS (802 rows)
+# creating new dataset
+GE2022_2 <- GE2022[!is.na(GE2022$ESCS), ]
+```
+
+#### Splitting ESCS
+
+```{r}
+# Creating new dataset where ESCS is split and equal school weights are created
+GE2022_3<- GE2022_2 |> group_by(CNTSCHID) |> 
+  mutate(schoolsize = n(), ESCS_between_original = mean(ESCS)) |> # school mean
+  ungroup() |> mutate(ESCS_within = ESCS - ESCS_between_original, # student deviation from school mean
+                      ESCS_between = ESCS_between_original - mean(ESCS_between_original)) # centering
+
+# creating equal school and student weights variable
+GE2022_3$student_equalweight<- 1
+```
+
+```{r}
+# creating dataset with escs statistics per school (for descriptive table)
+GE_within<- GE2022_3 |>
+  group_by(CNTSCHID) |>
+  summarise(mean_within = mean(ESCS_within),
+            mean_within_sq = mean(ESCS_within^2),
+            school_weight = first(W_SCHGRNRABWT)) |> ungroup()
+
+# calculation the mean based on the school weights
+escs_within_mean<- weighted.mean(GE_within$mean_within, GE_within$school_weight)
+
+escs_within_sd<- sqrt(weighted.mean(GE_within$mean_within_sq, GE_within$school_weight) - escs_within_mean^2)
+
+# between schools
+GE_schools<- GE2022_3 |>
+group_by(CNTSCHID) |> summarise(ESCS_between = first(ESCS_between),
+                                school_weight = first(W_SCHGRNRABWT)) |>
+  ungroup()
+
+escs_between_mean<- weighted.mean(GE_schools$ESCS_between, GE_schools$school_weight)
+
+escs_between_sd<- sqrt(weighted.mean(GE_schools$ESCS_between^2, GE_schools$school_weight) - escs_between_mean^2)
+```
+
+#### Fitting domain-specific MLM Germany
+
+```{r}
+# first fitting nullmodel with equal student weights and conditional school weights
+GE2022_NULLMATHMODELS<- mixPV(PV1MATH + PV2MATH +PV3MATH +PV4MATH +PV5MATH +PV6MATH +PV7MATH +PV8MATH +PV9MATH +PV10MATH ~ 1 + (1 | CNTSCHID), data = GE2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+# full model
+GE2022_MATHMODELS<- mixPV(PV1MATH + PV2MATH +PV3MATH +PV4MATH +PV5MATH +PV6MATH +PV7MATH +PV8MATH +PV9MATH +PV10MATH ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = GE2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+summary(GE2022_NULLMATHMODELS)
+summary(GE2022_MATHMODELS)
+
+# calculating icc and strength
+icc_GE2022_math<- icc(4566.8, 4883.0)
+
+between_strength_GE2022_math<- strength(4566.8, 1211.12)
+within_strength_GE2022_math<- strength(4883.0, 4734.52)
+total_strength_GE2022_math<- strength_total(4566.8, 4883.0, 1211.12, 4734.52)
+
+seg_GE2022_math<- data.frame(icc = icc_GE2022_math, within_strength = within_strength_GE2022_math, between_strength = between_strength_GE2022_math, total_strength = total_strength_GE2022_math)
+```
+
+```{r}
+# first fitting nullmodel with equal student weights and conditional school weights
+GE2022_NULLSCIENCEMODELS<- mixPV(PV1SCIE + PV2SCIE +PV3SCIE +PV4SCIE +PV5SCIE +PV6SCIE +PV7SCIE +PV8SCIE +PV9SCIE +PV10SCIE ~ 1 + (1 | CNTSCHID), data = GE2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+# full model
+GE2022_SCIENCEMODELS<- mixPV(PV1SCIE + PV2SCIE +PV3SCIE +PV4SCIE +PV5SCIE +PV6SCIE +PV7SCIE +PV8SCIE +PV9SCIE +PV10SCIE ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = GE2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+summary(GE2022_NULLSCIENCEMODELS)
+summary(GE2022_SCIENCEMODELS)
+
+# calculating icc and strength
+icc_GE2022_science<- icc(6390.3, 6323.5)
+
+between_strength_GE2022_science<- strength(6390.3, 1745.22)
+within_strength_GE2022_science<- strength(6323.5, 6171.23)
+total_strength_GE2022_science<- strength_total(6390.3, 6323.5, 1745.22, 6171.23)
+
+seg_GE2022_science<- data.frame(icc = icc_GE2022_science, within_strength = within_strength_GE2022_science, between_strength = between_strength_GE2022_science, total_strength = total_strength_GE2022_science)
+```
+
+```{r}
+# first fitting nullmodel with equal student weights and conditional school weights
+GE2022_NULLREADMODELS<- mixPV(PV1READ + PV2READ +PV3READ +PV4READ +PV5READ +PV6READ +PV7READ +PV8READ +PV9READ +PV10READ ~ 1 + (1 | CNTSCHID), data = GE2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+# full model
+GE2022_READMODELS<- mixPV(PV1READ + PV2READ +PV3READ +PV4READ +PV5READ +PV6READ +PV7READ +PV8READ +PV9READ +PV10READ ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = GE2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+summary(GE2022_NULLREADMODELS)
+summary(GE2022_READMODELS)
+
+# calculating icc and strength
+icc_GE2022_read<- icc(6137.9, 6387.0)
+
+between_strength_GE2022_read<- strength(6137.9, 2117.15)
+within_strength_GE2022_read<- strength(6387.0, 6319.48)
+total_strength_GE2022_read<- strength_total(6137.9, 6387.0, 2117.15, 6319.48)
+
+seg_GE2022_read<- data.frame(icc = icc_GE2022_read, within_strength = within_strength_GE2022_read, between_strength = between_strength_GE2022_read, total_strength = total_strength_GE2022_read)
+```
+
+#### General achievement creation Germany
+
+```{r}
+GE2022_4<- GE2022_3 |> mutate(PV1general = (PV1MATH + PV1READ + PV1SCIE)/3) |>
+                       mutate(PV2general = (PV2MATH + PV2READ + PV2SCIE)/3) |> 
+                       mutate(PV3general = (PV3MATH + PV3READ + PV3SCIE)/3) |> 
+                       mutate(PV4general = (PV4MATH + PV4READ + PV4SCIE)/3) |> 
+                       mutate(PV5general = (PV5MATH + PV5READ + PV5SCIE)/3) |> 
+                       mutate(PV6general = (PV6MATH + PV6READ + PV6SCIE)/3) |> 
+                       mutate(PV7general = (PV7MATH + PV7READ + PV7SCIE)/3) |> 
+                       mutate(PV8general = (PV8MATH + PV8READ + PV8SCIE)/3) |> 
+                       mutate(PV9general = (PV9MATH + PV9READ + PV9SCIE)/3) |> 
+                       mutate(PV10general = (PV10MATH + PV10READ + PV10SCIE)/3)
+```
+
+
+```{r}
+# obtaining descriptive statistics for table 1 with specified function
+
+math2022GE_descriptives<- plausible_values_descriptive_stats(GE2022_4, "MATH")
+science2022GE_descriptives<- plausible_values_descriptive_stats(GE2022_4, "SCIE")
+read2022GE_descriptives<- plausible_values_descriptive_stats(GE2022_4, "READ")
+general2022GE_descriptives<- plausible_values_descriptive_stats(GE2022_4, "general")
+
+GE2022ESCS_descriptive<- descriptive_stats_ESCS(GE2022_4)
+```
+
+#### MLM general achievement Germany
+
+```{r}
+# First fitting null-model
+GE2022_NULLGENERALMODELS<- mixPV(PV1general + PV2general +PV3general +PV4general +PV5general +PV6general +PV7general +PV8general +PV9general +PV10general ~ 1 + (1 | CNTSCHID), data = GE2022_4, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+# Fitting model including ESCS within and between
+GE2022_GENERALMODELS<- mixPV(PV1general + PV2general +PV3general +PV4general +PV5general +PV6general +PV7general +PV8general +PV9general +PV10general ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = GE2022_4, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+# Model results
+summary(GE2022_NULLGENERALMODELS)
+summary(GE2022_GENERALMODELS)
+
+# Computing ICC
+icc_GE2022_general<- icc(5578.2, 4953.8)
+
+# Computing SEG
+between_strength_GE2022_general<- strength(5578.2, 1606.35)
+within_strength_GE2022_general<- strength(4953.8, 4830.33)
+total_strength_GE2022_general<- strength_total(5578.2, 4953.8, 1606.35, 4830.33)
+
+seg_GE2022_general<- data.frame(icc = icc_GE2022_general, within_strength = within_strength_GE2022_general, between_strength = between_strength_GE2022_general, total_strength = total_strength_GE2022_general)
+
+```
+
+```{r}
+# loading in dataset for selected countries (now Finland)
+# this can be selected based on the country variables CNTRYID or CNT variable
+# the paste0 argument is used to select all 10 plausible values per domain at once
+
+# Finland 2022
+dataFINschool2022<- read_sav("CY08MSP_SCH_2022.SAV") |>
+  filter(CNT == "FIN")
+
+dataFINstudent2022<- read_sav("CY08MSP_STU_2022.SAV", 
+                             col_select = any_of(c("CNT", "CNTRYID", "CNTSCHID", "CNTSTUID", "ESCS", "W_FSTUWT",                              paste0("PV", 1:10, "MATH"), 
+                                         paste0("PV", 1:10, "READ"), 
+                                         paste0("PV", 1:10, "SCIE"),
+                                         paste0("W_FSTURWT", 1:80)))) |> filter(CNT == "FIN")
+
+# merging school and student data can be done with the CNT and CNTSCHID variables
+FIN2022<- merge(dataFINschool2022, dataFINstudent2022, by = "CNTSCHID")
+```
+
+```{r}
+# about 3% missing
+percentage_escs_FIN2022<- FIN2022 |> select(ESCS)
+pm <- colMeans(is.na(percentage_escs_FIN2022))
+pm[]
+naniar::vis_miss(percentage_escs_FIN2022)
+
+# listwise deletion for students with missing ESCS (802 rows)
+FIN2022_2 <- FIN2022[!is.na(FIN2022$ESCS), ]
+```
+
+```{r}
+# Also constructing the two components for Finland
+FIN2022_3<- FIN2022_2 |> group_by(CNTSCHID) |> 
+  mutate(schoolsize = n(), ESCS_between = mean(ESCS)) |> # school mean
+  ungroup() |> mutate(ESCS_within = ESCS - ESCS_between, # creating within mean
+                      ESCS_between = ESCS_between - mean(ESCS_between)) # centering
+
+FIN2022_3$student_equalweight<- 1
+```
+
+```{r}
+# descriptive statistics
+# within schools
+FIN_within<- FIN2022_3 |>
+  group_by(CNTSCHID) |>
+  summarise(mean_within = mean(ESCS_within),
+            mean_within_sq = mean(ESCS_within^2),
+            school_weight = first(W_SCHGRNRABWT)) |> ungroup()
+
+escs_within_mean<- weighted.mean(FIN_within$mean_within, FIN_within$school_weight)
+
+escs_within_sd<- sqrt(weighted.mean(FIN_within$mean_within_sq, FIN_within$school_weight) - escs_within_mean^2)
+
+# between schools
+FIN_schools<- FIN2022_3 |>
+group_by(CNTSCHID) |> summarise(ESCS_between = first(ESCS_between),
+                                school_weight = first(W_SCHGRNRABWT)) |>
+  ungroup()
+
+escs_between_mean<- weighted.mean(FIN_schools$ESCS_between, FIN_schools$school_weight)
+
+escs_between_sd<- sqrt(weighted.mean(FIN_schools$ESCS_between^2, FIN_schools$school_weight) - escs_between_mean^2)
+```
+
+#### MLM domain specific achievement Finland
+
+```{r}
+FIN2022_NULLREADMODELS<- mixPV(PV1READ + PV2READ +PV3READ +PV4READ +PV5READ +PV6READ +PV7READ +PV8READ +PV9READ +PV10READ ~ 1 + (1 | CNTSCHID), data = FIN2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+FIN2022_READMODELS<- mixPV(PV1READ + PV2READ +PV3READ +PV4READ +PV5READ +PV6READ +PV7READ +PV8READ +PV9READ +PV10READ ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = FIN2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+summary(FIN2022_NULLREADMODELS)
+summary(FIN2022_READMODELS)
+
+icc_FIN2022_read<- icc(975.06, 9930.48)
+
+between_strength_FIN2022_read<- strength(975.06, 652.37)
+within_strength_FIN2022_read<- strength(9930.48, 9097.86)
+total_strength_FIN2022_read<- strength_total(975.06, 9930.48, 652.37, 9097.86)
+
+seg_FIN2022_read<- data.frame(icc = icc_FIN2022_read, within_strength = within_strength_FIN2022_read, between_strength = between_strength_FIN2022_read, total_strength = total_strength_FIN2022_read)
+```
+
+```{r}
+FIN2022_NULLMATHMODELS<- mixPV(PV1MATH + PV2MATH +PV3MATH +PV4MATH +PV5MATH +PV6MATH +PV7MATH +PV8MATH +PV9MATH +PV10MATH ~ 1 + (1 | CNTSCHID), data = FIN2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+FIN2022_MATHMODELS<- mixPV(PV1MATH + PV2MATH +PV3MATH +PV4MATH +PV5MATH +PV6MATH +PV7MATH +PV8MATH +PV9MATH +PV10MATH ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = FIN2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+summary(FIN2022_NULLMATHMODELS)
+summary(FIN2022_MATHMODELS)
+
+icc_FIN2022_math<- icc(709.54, 7283.24)
+
+between_strength_FIN2022_math<- strength(709.54, 380.23)
+within_strength_FIN2022_math<- strength(7283.24, 6564.21)
+total_strength_FIN2022_math<- strength_total(709.54, 7283.24, 380.23, 6564.21)
+
+seg_FIN2022_math<- data.frame(icc = icc_FIN2022_math, within_strength = within_strength_FIN2022_math, between_strength = between_strength_FIN2022_math, total_strength = total_strength_FIN2022_math)
+```
+
+```{r}
+FIN2022_NULLSCIENCEMODELS<- mixPV(PV1SCIE + PV2SCIE +PV3SCIE +PV4SCIE +PV5SCIE +PV6SCIE +PV7SCIE +PV8SCIE +PV9SCIE +PV10SCIE ~ 1 + (1 | CNTSCHID), data = FIN2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+FIN2022_SCIENCEMODELS<- mixPV(PV1SCIE + PV2SCIE +PV3SCIE +PV4SCIE +PV5SCIE +PV6SCIE +PV7SCIE +PV8SCIE +PV9SCIE +PV10SCIE ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = FIN2022_3, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+summary(FIN2022_NULLSCIENCEMODELS)
+summary(FIN2022_SCIENCEMODELS)
+
+icc_FIN2022_science<- icc(1025.51, 10442.77)
+
+between_strength_FIN2022_science<- strength(1025.51, 751.41)
+within_strength_FIN2022_science<- strength(10442.77, 9520.73)
+total_strength_FIN2022_science<- strength_total(1025.51, 10442.77, 751.41, 9520.73)
+
+seg_FIN2022_science<- data.frame(icc = icc_FIN2022_science, within_strength = within_strength_FIN2022_science, between_strength = between_strength_FIN2022_science, total_strength = total_strength_FIN2022_science)
+```
+
+#### MLM general achievement Finland
+
+```{r}
+# Creating general achievement variable 
+FIN2022_4<- FIN2022_3 |> mutate(PV1general = (PV1MATH + PV1READ + PV1SCIE)/3) |>
+                       mutate(PV2general = (PV2MATH + PV2READ + PV2SCIE)/3) |> 
+                       mutate(PV3general = (PV3MATH + PV3READ + PV3SCIE)/3) |> 
+                       mutate(PV4general = (PV4MATH + PV4READ + PV4SCIE)/3) |> 
+                       mutate(PV5general = (PV5MATH + PV5READ + PV5SCIE)/3) |> 
+                       mutate(PV6general = (PV6MATH + PV6READ + PV6SCIE)/3) |> 
+                       mutate(PV7general = (PV7MATH + PV7READ + PV7SCIE)/3) |> 
+                       mutate(PV8general = (PV8MATH + PV8READ + PV8SCIE)/3) |> 
+                       mutate(PV9general = (PV9MATH + PV9READ + PV9SCIE)/3) |> 
+                       mutate(PV10general = (PV10MATH + PV10READ + PV10SCIE)/3)
+```
+
+```{r}
+# Running null-model
+FIN2022_NULLGENERALMODELS<- mixPV(PV1general + PV2general +PV3general +PV4general +PV5general +PV6general +PV7general +PV8general +PV9general +PV10general ~ 1 + (1 | CNTSCHID), data = FIN2022_4, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+# Running model with ESCS's
+FIN2022_GENERALMODELS<- mixPV(PV1general + PV2general +PV3general +PV4general +PV5general +PV6general +PV7general +PV8general +PV9general +PV10general ~ ESCS_within + ESCS_between + (1 | CNTSCHID), data = FIN2022_4, weights = c("student_equalweight", "W_SCHGRNRABWT"), cWeights = T)
+
+# Model results
+summary(FIN2022_GENERALMODELS)
+summary(FIN2022_NULLGENERALMODELS)
+
+# Calculating icc
+icc_FIN2022_general<- icc(841.68, 7937.89)
+
+# SEG
+within_strength_FIN2022_general<- strength(7937.89, 7115.88)
+between_strength_FIN2022_general<- strength(841.68, 533.98)
+total_strength_FIN2022_general<- strength_total(841.68, 7937.89, 533.98, 7115.88)
+
+seg_FIN2022_general<- data.frame(icc = icc_FIN2022_general, within_strength = within_strength_FIN2022_general, between_strength = between_strength_FIN2022_general, total_strength = total_strength_FIN2022_general)
+
+```
+
+#### Descriptive statistics Finland
+
+```{r}
+math2022FIN_descriptives<- plausible_values_descriptive_stats(FIN2022_4, "MATH")
+science2022FIN_descriptives<- plausible_values_descriptive_stats(FIN2022_4, "SCIE")
+read2022FIN_descriptives<- plausible_values_descriptive_stats(FIN2022_4, "READ")
+general2022FIN_descriptives<- plausible_values_descriptive_stats(FIN2022_4, "general")
+
+FIN2022ESCS_descriptive<- descriptive_stats_ESCS(FIN2022_4)
+```
+
+########### Creating plots
+
+```{r}
+# creating an overview of all the main data values to create plots
+overview<- tribble(
+  ~Country, ~Domain, ~b0, ~tau_null, ~sigma_null, ~tau_full, ~sigma_full, ~b_within, ~se_within, ~b_between, ~se_between, "Finland", "General", 492.32, 841.68, 7937.89, 533.98, 7115.88, 36.47, 1.54, 57.13, 8.00, "Finland", "Mathematics", 481.16, 709.54, 7283.24, 380.23, 6564.21, 34.05, 1.43, 58.70, 7.24, "Finland", "Reading", 487.71, 975.06, 9930.48, 652.37, 9097.86, 36.55, 1.88, 60.00, 10.43, "Finland", "Science", 507.98, 1025.51, 10442.77, 751.41, 9520.73, 38.81, 1.83, 52.32, 9.22, "Germany", "General", 479.44, 5578.2, 4953.8, 1606.35, 4830.33, 13.13, 1.66, 101.90, 6.71, "Germany", "Mathematics", 474.47, 4566.8, 4883.0, 1211.12, 4734.52, 13.91, 1.56, 95.18, 5.88, "Germany", "Reading", 474.78, 6137.9, 6387.0, 2117.15, 6319.48, 11.01, 2.14, 100.97, 8.24, "Germany", "Science", 489.83, 6390.3, 6323.5, 1745.22, 6171.23, 14.48, 1.91, 110.23, 6.79 
+)
+```
+
+```{r}
+# compute ICC and strengths (again)
+overview<- overview |>
+  mutate(icc = icc(tau_null, sigma_null),
+         between_strength = strength(tau_null, tau_full),
+         within_strength = strength(sigma_null, sigma_full),
+         total_strength = strength_total(tau_null, sigma_null, tau_full, sigma_full),
+         between_share = icc*between_strength,
+         within_share = (1-icc)*within_strength,
+         Domain = factor(Domain, levels = c("General", "Mathematics", "Reading", "Science")), Country = factor(Country, levels = c("Finland", "Germany")))
+```
+
+```{r}
+slopesplot<- overview |>
+  select(Country, Domain, b_within, se_within, b_between, se_between) |>
+  pivot_longer(c(b_within, se_within, b_between, se_between),
+               names_to = c(".value", "type"), names_sep = "_") |>
+  mutate(Component = recode(type, within = "Within school", between = "Between school"), Component = factor(Component, levels = c("Within school", "Between school")))
+```
+
+########### Slope plot
+
+```{r}
+ggplot(slopesplot, aes(Domain, b, fill = Component)) +
+  geom_col(position = position_dodge(width = 0.9), colour = "black", width = 0.9)+
+  geom_errorbar(aes(ymin = b - se, ymax = b + se),
+                position = position_dodge(width = 0.9), width = 0.25) +
+  geom_text(aes(y = b+se, label = round(b)),
+            position = position_dodge(width = 0.9), vjust= -0.5, size = 3) +
+  facet_wrap(~Country) +
+ scale_fill_manual(values = c("Within school" = "#e80d74", "Between school" = "#0075AA")) + theme_bw() + labs(x = NULL, y = "Slope (points per unit of ESCS)") +
+  theme(axis.text.x = element_text(angle = 25, vjust = 1, hjust = 1))
+
+```
+########### Strength & ICC plot
+
+```{r}
+strengthplot<- overview |>
+  mutate("Between: explained by ESCS" = 100*between_share,
+         "Within: explained by ESCS" = 100*within_share) |>
+  
+  select(Country, Domain, "Between: explained by ESCS", "Within: explained by ESCS") |> pivot_longer(c("Between: explained by ESCS", "Within: explained by ESCS"), names_to = "Component", values_to = "share") |> mutate(Component = factor(Component, levels = c("Within: explained by ESCS", "Between: explained by ESCS")))
+```
+
+```{r}
+icc_text<- overview |>
+  mutate(icc_value = paste0("ICC = ", round(icc,3))) |>
+  select(Country, Domain, icc_value)
+
+ggplot(strengthplot, aes(share, Country, fill = Component)) +
+  geom_col(colour = "black") + 
+  geom_text(aes(label = ifelse(share >= 5, paste0(round(share), "%"), "")),
+            position= position_stack(vjust = 0.5), size =3) +
+  geom_text(data = icc_text, aes(x = 42, y = Country, label = icc_value),
+            inherit.aes = F, hjust = 0, size = 3) + 
+  facet_wrap(~Domain, ncol = 2)+ 
+  scale_y_discrete(limits = rev) + 
+  coord_cartesian(xlim = c(0,60)) + 
+  scale_fill_manual(values = c("Between: explained by ESCS" = "#0075AA", "Within: explained by ESCS" = "#e80d74")) + theme_bw() + labs(x= "% of total variance in achievement domain explained by ESCS") + theme(legend.position = "bottom")
+```
